@@ -6,7 +6,6 @@ from dotenv import load_dotenv
 import io
 import google.generativeai as genai
 import markdown
-from bs4 import BeautifulSoup
 from html2image import Html2Image
 from PIL import Image
 
@@ -16,19 +15,24 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 NEWSLETTER_ROLE_ID = os.getenv("NEWSLETTER_ROLE_ID")
 
-print(GEMINI_API_KEY)
-print(DISCORD_WEBHOOK_URL)
-print(NEWSLETTER_ROLE_ID)
-
-
-
 SUBREDDIT = "vitap"
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'Connection': 'keep-alive'
-}
+# Reddit blocks anonymous/datacenter access, so we read from public archive mirrors instead.
+# Tried in order; the first one that returns posts wins.
+ARCHIVES = [
+    {
+        "name": "Arctic Shift",
+        "posts": "https://arctic-shift.photon-reddit.com/api/posts/search",
+        "comments": "https://arctic-shift.photon-reddit.com/api/comments/search",
+    },
+    {
+        "name": "PullPush",
+        "posts": "https://api.pullpush.io/reddit/search/submission/",
+        "comments": "https://api.pullpush.io/reddit/search/comment/",
+    },
+]
+HEADERS = {'User-Agent': 'vitap-newsletter-bot/1.0'}
+LOOKBACK_HOURS = 48  # scores in the archives are snapshots that grow over time, so don't look only at the last few hours
+MAX_STORIES = 10
 IMAGE_FILENAME = "vitap_daily_news.png"
 
 genai.configure(api_key=GEMINI_API_KEY)
@@ -137,99 +141,104 @@ NEWSPAPER_CSS = """
 </style>
 """
 
-def fetch_stories():
-    url = f"https://old.reddit.com/r/{SUBREDDIT}/top/"
-    print(f"🕵️  Gathering intel from {url}...")
-    
-    try:
-        resp = requests.get(url, headers=HEADERS)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"❌ Failed to fetch front page: {e}")
-        return [], []
+def fetch_posts(archive):
+    now = int(time.time())
+    resp = requests.get(
+        archive["posts"],
+        params={
+            "subreddit": SUBREDDIT,
+            "after": now - LOOKBACK_HOURS * 3600,
+            "limit": 100,
+            "sort": "desc",
+        },
+        headers=HEADERS,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    posts = [
+        p for p in resp.json().get("data", [])
+        if not p.get("removed_by_category") and p.get("author") != "[deleted]"
+    ]
+    # Archive scores lag behind real ones, so blend upvotes and comment count.
+    posts.sort(key=lambda p: p.get("score", 0) + p.get("num_comments", 0), reverse=True)
+    return posts[:MAX_STORIES]
 
-    soup = BeautifulSoup(resp.text, 'html.parser')
-    # Filter for standard posts (ignore ads/promoted)
-    posts = [p for p in soup.select('#siteTable .thing') if 'promoted' not in p.get('class', [])][:10]
-    
+
+def fetch_top_comments(archive, post_id, n=2):
+    resp = requests.get(
+        archive["comments"],
+        params={"link_id": post_id, "limit": 100},
+        headers=HEADERS,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    comments = [
+        c for c in resp.json().get("data", [])
+        if c.get("body") and c["body"] not in ("[deleted]", "[removed]")
+    ]
+    comments.sort(key=lambda c: c.get("score", 0), reverse=True)
+    return [f"- {c.get('author', 'Unknown')}: {c['body'].strip()[:120]}" for c in comments[:n]]
+
+
+def fetch_stories():
+    posts, archive = [], None
+    for archive in ARCHIVES:
+        print(f"🕵️  Gathering intel from {archive['name']}...")
+        try:
+            posts = fetch_posts(archive)
+        except Exception as e:
+            print(f"❌ {archive['name']} failed: {e}")
+            continue
+        if posts:
+            break
+        print(f"⚠️ {archive['name']} returned no posts.")
+
     if not posts:
-        print("⚠️ No posts found on the page.")
         return [], []
 
     stories = []
     downloaded_images = []
 
     for idx, post in enumerate(posts, 1):
-        # Extract basic post info
-        title_elem = post.select_one('p.title a.title')
-        title = title_elem.text.strip() if title_elem else "No Title"
-        
-        author_elem = post.select_one('a.author')
-        author = author_elem.text.strip() if author_elem else "Unknown"
-        
-        score_elem = post.select_one('.score.unvoted')
-        score = score_elem.text.strip() if score_elem else "0"
-        
-        comments_elem = post.select_one('a.comments')
-        comments_url = comments_elem['href'] if comments_elem else None
-        
-        # Check for image URL
-        data_url = post.get('data-url', '')
-        img_url = data_url if data_url.endswith(('.jpg', '.png', '.jpeg', '.gif', '.webp')) else None
+        title = post.get("title", "No Title").strip()
+        author = post.get("author", "Unknown")
+        score = post.get("score", 0)
+        body_text = (post.get("selftext") or "").strip()[:400]
 
-        body_text = ""
+        url = post.get("url") or ""
+        img_url = url if url.lower().endswith(('.jpg', '.png', '.jpeg', '.gif', '.webp')) else None
+
         comments_text = []
-
-        # Scrape Comments Page
-        if comments_url:
-            if not comments_url.startswith('http'):
-                comments_url = "https://old.reddit.com" + comments_url
-                
-            time.sleep(1) # Be nice to Reddit's servers
-            try:
-                c_resp = requests.get(comments_url, headers=HEADERS)
-                c_soup = BeautifulSoup(c_resp.text, 'html.parser')
-                
-                # Extract main post text if exists
-                expando = c_soup.select_one('.expando .usertext-body .md')
-                if expando:
-                    body_text = expando.text.strip()[:400]
-                
-                # Extract top 2 comments
-                comments_list = c_soup.select('.commentarea .thing.comment')[:2]
-                for c in comments_list:
-                    c_author_elem = c.select_one('a.author')
-                    c_author = c_author_elem.text.strip() if c_author_elem else "Unknown"
-                    
-                    c_body_elem = c.select_one('.usertext-body .md')
-                    c_body = c_body_elem.text.strip() if c_body_elem else ""
-                    
-                    if c_body and c_body != "[deleted]":
-                        comments_text.append(f"- {c_author}: {c_body[:120]}")
-            except Exception as e:
-                print(f"⚠️ Failed to parse comments for {title[:20]}: {e}")
+        try:
+            comments_text = fetch_top_comments(archive, post["id"])
+        except Exception as e:
+            print(f"⚠️ Failed to fetch comments for {title[:20]}: {e}")
 
         # Download image if it exists to pass to Gemini
         if img_url:
             try:
-                img_r = requests.get(img_url, headers=HEADERS)
+                img_r = requests.get(img_url, headers=HEADERS, timeout=30)
                 if img_r.status_code == 200:
                     img_obj = Image.open(io.BytesIO(img_r.content)).convert('RGB')
                     downloaded_images.append(img_obj)
+                else:
+                    img_url = None
             except Exception as e:
                 print(f"⚠️ Failed to download image {img_url}: {e}")
+                img_url = None
 
         # Construct Story Text
         story_blob = f"---\nTITLE: {title}\nAUTHOR: u/{author}\nUPVOTES: {score}\n"
         if body_text:
             story_blob += f"BODY TEXT: {body_text}...\n"
         if img_url:
-            story_blob += f"[IMAGE ATTACHED AND SENT TO AI]\n"
+            story_blob += "[IMAGE ATTACHED AND SENT TO AI]\n"
         if comments_text:
             story_blob += "TOP COMMENTS:\n" + "\n".join(comments_text) + "\n"
 
         stories.append(story_blob)
-        print(f"✅ Fetched ({idx}/10): {title[:40]}...")
+        print(f"✅ Fetched ({idx}/{len(posts)}): {title[:40]}...")
+        time.sleep(0.5)  # be nice to the volunteer-run archive
 
     return stories, downloaded_images
 
@@ -395,3 +404,9 @@ if __name__ == "__main__":
         send_image_to_discord()
     else:
         print("No news today.")
+        if DISCORD_WEBHOOK_URL:
+            requests.post(
+                DISCORD_WEBHOOK_URL,
+                json={"content": "Newsletter failed: no posts could be fetched from the Reddit archives today."},
+                timeout=30,
+            )
