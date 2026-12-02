@@ -8,8 +8,17 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
 
     steps:
+      # GitHub disables schedules after 60 days without repo activity; re-enabling resets the timer
+      - name: Keepalive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable daily_news.yml --repo ${{ github.repository }}
+
       - name: Checkout code
         uses: actions/checkout@v3
 
